@@ -358,6 +358,17 @@ create_vm() {
     # not a hardcoded filesystem path — import-from accepts a volid and this works
     # regardless of which storage PVE_ISO_STORAGE points at.
     local img_volid="${PVE_ISO_STORAGE}:iso/${UBUNTU_IMG_NAME}"
+    # PVE 9 rejects iso-content volids for import-from ("needs to be 'images'
+    # or 'import'"). root@pam may pass an absolute path, so resolve the volid
+    # to its on-disk path via the API and import from that instead.
+    if [[ "$DRY_RUN" != true ]]; then
+        local img_path
+        img_path=$(pve_get "/nodes/${PVE_NODE}/storage/${PVE_ISO_STORAGE}/content/$(echo "$img_volid" | urlencode)" \
+            | json_val "['data']['path']")
+        if [[ -n "$img_path" && "$img_path" != "None" ]]; then
+            img_volid="$img_path"
+        fi
+    fi
 
     if [[ "$DRY_RUN" == true ]]; then
         dry "Create VM '${VM_NAME}' (ID: ${VM_ID:-auto})"
@@ -397,7 +408,8 @@ create_vm() {
     local upid
     upid=$(echo "$response" | json_val "['data']")
 
-    if [[ -z "$upid" ]]; then
+    # json_val prints "None" when the API returns an error (data: null)
+    if [[ -z "$upid" || "$upid" == "None" ]]; then
         err "VM creation failed: ${response}"
         exit 1
     fi
