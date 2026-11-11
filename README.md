@@ -251,12 +251,14 @@ sudo ./sec-audit.sh --audit --report /tmp/report.txt  # Save results to file
   [PASS] UFW is active
 ```
 
-**`--harden`** — Applies fixes. Idempotent. SSH changes go to a drop-in file (`/etc/ssh/sshd_config.d/99-sec-audit.conf`), not the original config.
+**`--harden`** — Applies fixes. Idempotent. SSH changes go to a drop-in file (`/etc/ssh/sshd_config.d/00-sec-audit.conf`), not the original config. It is named `00-` because sshd keeps the *first* value it reads for each setting, so a later drop-in such as cloud-init's `50-cloud-init.conf` (which can set `PasswordAuthentication yes`) cannot override it. SSH checks read the effective config from `sshd -T`, and the run fails loudly if another file still wins. Package updates use `apt-get dist-upgrade` so held-back kernel updates install; a `[WARN]` asks for a reboot when one is pending. Kernel settings are also synced into `/etc/ufw/sysctl.conf`, which UFW reapplies at every boot.
+
+Upgrading from an earlier version: the next `--harden` writes `00-sec-audit.conf` and removes the old `99-sec-audit.conf` once SSH is confirmed working.
 
 ```
   [PASS] Ubuntu 24.04 LTS detected
   [FIXED] Root account locked
-  [FIXED] SSH hardening written to /etc/ssh/sshd_config.d/99-sec-audit.conf
+  [FIXED] SSH hardening written to /etc/ssh/sshd_config.d/00-sec-audit.conf
   [FIXED] UFW enabled (default deny incoming, allow outgoing)
 ```
 

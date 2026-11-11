@@ -21,6 +21,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF_FILE="${SCRIPT_DIR}/sec-audit.conf"
 LOG_FILE="/var/log/sec-audit.log"
 REPORT_FILE=""
+SSH_DROPIN="/etc/ssh/sshd_config.d/00-sec-audit.conf"
+SSH_DROPIN_LEGACY="/etc/ssh/sshd_config.d/99-sec-audit.conf"
+UFW_SYSCTL="/etc/ufw/sysctl.conf"
 
 # Colors
 RED='\033[0;31m'
@@ -212,16 +215,30 @@ check_os() {
     # Check if system is up to date
     if [[ "$MODE" == "harden" ]]; then
         if [[ "$DRY_RUN" == true ]]; then
-            dry "Run apt update && apt upgrade -y"
+            dry "Run apt update && apt dist-upgrade -y"
         else
             echo -e "  ${BLUE}[INFO]${NC} Updating package lists..."
             timeout 60 apt-get update -qq > /dev/null 2>&1 || true
             local upgradable
-            upgradable=$( (timeout 30 apt list --upgradable 2>/dev/null || true) | grep -c upgradable || echo 0)
+            # `|| true`, not `|| echo 0`: grep -c already prints 0 on no match.
+            upgradable=$( (timeout 30 apt list --upgradable 2>/dev/null || true) | grep -c upgradable || true)
             if [[ "$upgradable" -gt 0 ]]; then
                 echo -e "  ${BLUE}[INFO]${NC} Upgrading ${upgradable} packages..."
-                DEBIAN_FRONTEND=noninteractive timeout 300 apt-get upgrade -y -qq > /dev/null 2>&1
-                changed "System packages upgraded (${upgradable} packages)"
+                # dist-upgrade, not upgrade: plain upgrade keeps back kernel
+                # metapackages (linux-generic etc.) because they pull in new
+                # packages, which silently leaves the host on its install-time
+                # kernel. confold keeps local edits to config files without a prompt.
+                # A fresh cloud image can have hundreds of pending updates, which
+                # takes well over 5 minutes on a small VPS.
+                DEBIAN_FRONTEND=noninteractive timeout 1800 apt-get dist-upgrade -y -qq \
+                    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold > /dev/null 2>&1
+                local remaining
+                remaining=$( (timeout 30 apt list --upgradable 2>/dev/null || true) | grep -c upgradable || true)
+                if [[ "$remaining" -gt 0 ]]; then
+                    warn "System packages upgraded, but ${remaining} still pending (check 'apt list --upgradable')"
+                else
+                    changed "System packages upgraded (${upgradable} packages)"
+                fi
             else
                 pass "System packages are up to date"
             fi
@@ -235,6 +252,11 @@ check_os() {
         else
             pass "System packages are up to date"
         fi
+    fi
+
+    # A new kernel or libc only takes effect after a reboot
+    if [[ -f /var/run/reboot-required ]]; then
+        warn "Reboot required to finish applying updates"
     fi
 }
 
@@ -275,6 +297,18 @@ ssh_self_test() {
         | grep -q "^SSH-"
 }
 
+# Effective value of an sshd keyword, as sshd itself resolves it.
+# Reading the files can't get this right: sshd keeps the FIRST value it sees,
+# drop-ins load alphabetically before the rest of sshd_config, and Match blocks
+# apply on top. `sshd -T` prints the resolved config (keywords in lowercase).
+ssh_effective_value() {
+    local key="${1,,}" val
+    val=$(sshd -T 2>/dev/null | awk -v k="$key" '$1 == k {print tolower($2); exit}' || true)
+    # Older name for prohibit-password, still printed by some OpenSSH versions
+    if [[ "$val" == "without-password" ]]; then val="prohibit-password"; fi
+    echo "$val"
+}
+
 check_ssh() {
     section "SSH Configuration"
 
@@ -287,22 +321,8 @@ check_ssh() {
         return
     fi
 
-    # Helper: get effective SSH config value (checks config.d overrides too)
-    get_ssh_value() {
-        local key="$1"
-        local val=""
-        # Check sshd_config.d files first (they override)
-        if [[ -d "$sshd_dir" ]]; then
-            val=$(grep -rhi "^\s*${key}\s" "$sshd_dir"/ 2>/dev/null | tail -1 | awk '{print tolower($2)}' || true)
-        fi
-        if [[ -z "$val" ]]; then
-            val=$(grep -hi "^\s*${key}\s" "$sshd_config" 2>/dev/null | tail -1 | awk '{print tolower($2)}' || true)
-        fi
-        echo "$val"
-    }
-
     # We write hardening overrides to a drop-in file for clean management
-    local hardening_file="${sshd_dir}/99-sec-audit.conf"
+    local hardening_file="$SSH_DROPIN"
 
     declare -A ssh_checks=(
         ["PermitRootLogin"]="$PERMIT_ROOT_LOGIN"
@@ -315,13 +335,12 @@ check_ssh() {
         ["X11Forwarding"]="no"
     )
 
-    # In harden mode, build the drop-in file
-    local harden_lines=()
+    ssh_checks["Port"]="$SSH_PORT"
 
-    for key in "${!ssh_checks[@]}"; do
+    for key in $(echo "${!ssh_checks[@]}" | tr ' ' '\n' | sort); do
         local expected="${ssh_checks[$key]}"
         local actual
-        actual=$(get_ssh_value "$key")
+        actual=$(ssh_effective_value "$key")
 
         if [[ "${actual,,}" == "${expected,,}" ]]; then
             pass "SSH ${key} = ${expected}"
@@ -330,7 +349,6 @@ check_ssh() {
                 if [[ "$DRY_RUN" == true ]]; then
                     dry "Set SSH ${key} = ${expected} (currently: ${actual:-default})"
                 else
-                    harden_lines+=("${key} ${expected}")
                     needs_restart=true
                 fi
             else
@@ -339,32 +357,35 @@ check_ssh() {
         fi
     done
 
-    # Check SSH port
-    local current_port
-    current_port=$(get_ssh_value "Port")
-    current_port="${current_port:-22}"
-    if [[ "$current_port" == "$SSH_PORT" ]]; then
-        pass "SSH port = ${SSH_PORT}"
-    else
-        if [[ "$MODE" == "harden" ]]; then
-            if [[ "$DRY_RUN" == true ]]; then
-                dry "Set SSH Port = ${SSH_PORT} (currently: ${current_port})"
-            else
-                harden_lines+=("Port ${SSH_PORT}")
-                needs_restart=true
-            fi
+    # Rewrite the drop-in with the FULL desired set, not just the keys that
+    # failed: writing only the failures would drop settings that passed only
+    # because this file already set them.
+    # Backup suffix is not *.conf, so sshd never loads it.
+    local backup_file="${hardening_file}.sec-audit-bak"
+    # Undo our write: put back the previous drop-in, or remove ours if there was none
+    revert_ssh_dropin() {
+        if [[ -f "$backup_file" ]]; then
+            mv -f "$backup_file" "$hardening_file"
         else
-            fail "SSH port = ${current_port} (expected: ${SSH_PORT})"
+            rm -f "$hardening_file"
         fi
-    fi
+    }
 
-    # Write drop-in file if we have changes
-    if [[ "$MODE" == "harden" && "$DRY_RUN" != true && ${#harden_lines[@]} -gt 0 ]]; then
+    if [[ "$MODE" == "harden" && "$DRY_RUN" != true && "$needs_restart" == true ]]; then
         mkdir -p "$sshd_dir"
-        printf "# Managed by sec-audit — do not edit manually\n" > "$hardening_file"
-        for line in "${harden_lines[@]}"; do
-            echo "$line" >> "$hardening_file"
-        done
+        rm -f "$backup_file"
+        if [[ -f "$hardening_file" ]]; then cp -p "$hardening_file" "$backup_file"; fi
+        local banner_line=""
+        banner_line=$(grep -hi "^\s*Banner\s" "$hardening_file" "$SSH_DROPIN_LEGACY" 2>/dev/null | head -1 || true)
+        {
+            printf "# Managed by sec-audit — do not edit manually\n"
+            printf "# Named 00- so it loads first: sshd keeps the FIRST value it reads for\n"
+            printf "# each keyword, so a later drop-in (e.g. 50-cloud-init.conf) cannot override it.\n"
+            for key in $(echo "${!ssh_checks[@]}" | tr ' ' '\n' | sort); do
+                echo "${key} ${ssh_checks[$key]}"
+            done
+            if [[ -n "$banner_line" ]]; then echo "$banner_line"; fi
+        } > "$hardening_file"
         changed "SSH hardening written to ${hardening_file}"
     fi
 
@@ -376,25 +397,37 @@ check_ssh() {
         if ! test_output=$(sshd -t 2>&1); then
             fail "sshd config is INVALID — NOT restarting (would lock you out)"
             echo "$test_output"
-            if [[ -f "$hardening_file" ]]; then
-                rm -f "$hardening_file"
-                warn "Reverted ${hardening_file}; sshd left running on previous config"
-            fi
+            revert_ssh_dropin
+            warn "Reverted ${hardening_file}; sshd left running on previous config"
         elif systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null; then
             changed "SSH service restarted"
             # Self-test: don't trust the restart — confirm sshd actually answers.
             if ssh_self_test "$SSH_PORT"; then
                 pass "SSH self-test: sshd answering on port ${SSH_PORT}"
+                rm -f "$backup_file"
+                # Earlier versions wrote 99-sec-audit.conf. It's superseded by our
+                # 00- file, so remove it once the new one is proven to work.
+                if [[ -f "$SSH_DROPIN_LEGACY" ]]; then
+                    rm -f "$SSH_DROPIN_LEGACY"
+                    changed "Removed legacy ${SSH_DROPIN_LEGACY}"
+                fi
+                # Confirm the settings actually won. Another drop-in that sorts
+                # before ours (e.g. 00-custom.conf) would still override them.
+                local key actual
+                for key in $(echo "${!ssh_checks[@]}" | tr ' ' '\n' | sort); do
+                    actual=$(ssh_effective_value "$key")
+                    if [[ "${actual,,}" != "${ssh_checks[$key],,}" ]]; then
+                        fail "SSH ${key} is still ${actual:-default} after restart (expected: ${ssh_checks[$key]}) — overridden by an earlier file; check: grep -ri '^\s*${key}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/"
+                    fi
+                done
             else
                 fail "SSH self-test FAILED — sshd not answering on port ${SSH_PORT}"
-                if [[ -f "$hardening_file" ]]; then
-                    rm -f "$hardening_file"
-                    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
-                    if ssh_self_test "$SSH_PORT"; then
-                        warn "Reverted ${hardening_file} and restored SSH — KEEP your current session open"
-                    else
-                        fail "SSH still not answering after revert — DO NOT close your session; use the provider console"
-                    fi
+                revert_ssh_dropin
+                systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+                if ssh_self_test "$SSH_PORT"; then
+                    warn "Reverted ${hardening_file} and restored SSH — KEEP your current session open"
+                else
+                    fail "SSH still not answering after revert — DO NOT close your session; use the provider console"
                 fi
             fi
         else
@@ -752,7 +785,7 @@ check_kernel_hardening() {
     fi
 
     local sysctl_file="/etc/sysctl.d/99-sec-audit.conf"
-    local sysctl_changes=()
+    local needs_write=false
 
     for key in $(echo "${!sysctl_checks[@]}" | tr ' ' '\n' | sort); do
         local expected="${sysctl_checks[$key]}"
@@ -766,7 +799,7 @@ check_kernel_hardening() {
                 if [[ "$DRY_RUN" == true ]]; then
                     dry "Set sysctl ${key} = ${expected} (currently: ${actual})"
                 else
-                    sysctl_changes+=("${key} = ${expected}")
+                    needs_write=true
                 fi
             else
                 fail "sysctl ${key} = ${actual} (expected: ${expected})"
@@ -774,11 +807,41 @@ check_kernel_hardening() {
         fi
     done
 
-    if [[ "$MODE" == "harden" && "$DRY_RUN" != true && ${#sysctl_changes[@]} -gt 0 ]]; then
-        printf "# Managed by sec-audit — do not edit manually\n" > "$sysctl_file"
-        for line in "${sysctl_changes[@]}"; do
-            echo "$line" >> "$sysctl_file"
+    # UFW applies its own /etc/ufw/sysctl.conf every time it starts, which is
+    # after sysctl.d at boot. Stock Ubuntu sets log_martians=0 there, so without
+    # this the value above holds until the next reboot and then silently reverts.
+    # That file uses slash-separated keys (net/ipv4/...).
+    if [[ -f "$UFW_SYSCTL" ]] && command -v ufw &> /dev/null; then
+        for key in $(echo "${!sysctl_checks[@]}" | tr ' ' '\n' | sort); do
+            local expected="${sysctl_checks[$key]}"
+            local ufw_key="${key//./\/}"
+            local ufw_val
+            ufw_val=$(grep -E "^\s*${ufw_key}\s*=" "$UFW_SYSCTL" 2>/dev/null | tail -1 | cut -d= -f2 | tr -d '[:space:]' || true)
+            if [[ -z "$ufw_val" || "$ufw_val" == "$expected" ]]; then
+                continue
+            fi
+            if [[ "$MODE" == "harden" ]]; then
+                if [[ "$DRY_RUN" == true ]]; then
+                    dry "Set ${ufw_key}=${expected} in ${UFW_SYSCTL} (currently: ${ufw_val}; reapplied by UFW at boot)"
+                else
+                    sed -i -E "s#^\s*${ufw_key}\s*=.*#${ufw_key}=${expected}#" "$UFW_SYSCTL"
+                    changed "${UFW_SYSCTL}: ${ufw_key}=${expected} (was ${ufw_val}; UFW would reset it at boot)"
+                fi
+            else
+                fail "${UFW_SYSCTL} sets ${ufw_key}=${ufw_val} (expected: ${expected}) — reverts sysctl at every boot"
+            fi
         done
+    fi
+
+    # Write the FULL desired set, not just the keys that failed: writing only
+    # the failures would drop settings that passed only because this file set them.
+    if [[ "$MODE" == "harden" && "$DRY_RUN" != true && "$needs_write" == true ]]; then
+        {
+            printf "# Managed by sec-audit — do not edit manually\n"
+            for key in $(echo "${!sysctl_checks[@]}" | tr ' ' '\n' | sort); do
+                echo "${key} = ${sysctl_checks[$key]}"
+            done
+        } > "$sysctl_file"
         sysctl --system > /dev/null 2>&1
         changed "Kernel parameters hardened via ${sysctl_file}"
     fi
@@ -894,9 +957,7 @@ BANNER
 
     # Ensure SSH uses the banner
     local ssh_banner
-    # `|| true`: no Banner directive yet is the normal case on a fresh host, but
-    # grep exits 1 and pipefail + set -e would abort the whole run right here.
-    ssh_banner=$(grep -ri "^\s*Banner" /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | tail -1 | awk '{print $2}' || true)
+    ssh_banner=$(ssh_effective_value "Banner")
     if [[ "$ssh_banner" == "/etc/issue.net" ]]; then
         pass "SSH Banner configured to /etc/issue.net"
     else
@@ -904,16 +965,26 @@ BANNER
             if [[ "$DRY_RUN" == true ]]; then
                 dry "Set SSH Banner to /etc/issue.net"
             else
-                local hardening_file="/etc/ssh/sshd_config.d/99-sec-audit.conf"
+                local hardening_file="$SSH_DROPIN"
+                mkdir -p "$(dirname "$hardening_file")"
                 if [[ -f "$hardening_file" ]]; then
-                    if ! grep -q "Banner" "$hardening_file"; then
+                    if ! grep -qi "^\s*Banner\s" "$hardening_file"; then
                         echo "Banner /etc/issue.net" >> "$hardening_file"
                     fi
                 else
                     echo -e "# Managed by sec-audit — do not edit manually\nBanner /etc/issue.net" > "$hardening_file"
                 fi
-                systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
-                changed "SSH Banner set to /etc/issue.net"
+                if sshd -t 2>/dev/null; then
+                    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+                    if [[ "$(ssh_effective_value "Banner")" == "/etc/issue.net" ]]; then
+                        changed "SSH Banner set to /etc/issue.net"
+                    else
+                        fail "SSH Banner still not /etc/issue.net — overridden by an earlier file in /etc/ssh/sshd_config.d/"
+                    fi
+                else
+                    sed -i "/^\s*Banner\s/Id" "$hardening_file"
+                    fail "sshd config invalid after adding Banner — reverted, sshd not restarted"
+                fi
             fi
         else
             fail "SSH Banner not set to /etc/issue.net"
