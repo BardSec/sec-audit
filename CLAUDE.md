@@ -50,8 +50,13 @@ sec-audit.conf.example      # Security config template
 - Each security area is a `check_*` function that works in both audit and harden mode
 - Mode determined by `$MODE` variable (`audit` or `harden`), with `$DRY_RUN` flag
 - Helpers: `pass`, `fail`, `warn`, `changed`, `dry`, `skip` for consistent output
-- SSH hardening writes to `/etc/ssh/sshd_config.d/99-sec-audit.conf` (drop-in, not inline edits)
-- Kernel hardening writes to `/etc/sysctl.d/99-sec-audit.conf`
+- SSH hardening writes the full managed set to `/etc/ssh/sshd_config.d/00-sec-audit.conf` (drop-in, not inline edits).
+  `00-` because sshd keeps the FIRST value per keyword; read effective values with `sshd -T`
+  (`ssh_effective_value`), never by grepping files
+- Kernel hardening writes the full managed set to `/etc/sysctl.d/99-sec-audit.conf` (sysctl.d is last-wins,
+  unlike sshd) and syncs matching keys in `/etc/ufw/sysctl.conf`, which UFW reapplies at boot
+- Managed files are always rewritten with every setting, never only the failing ones (a partial
+  rewrite drops settings that passed only because the file already set them)
 - Config is sourced as bash — variables override defaults
 - Tailscale/Docker awareness: adjusts `ip_forward` and `rp_filter` accordingly
 
